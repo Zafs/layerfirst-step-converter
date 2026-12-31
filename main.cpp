@@ -7,6 +7,7 @@
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_NurbsConvert.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
@@ -19,6 +20,8 @@
 #include <BRep_Tool.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <Geom_BSplineSurface.hxx>
+#include <Geom_RectangularTrimmedSurface.hxx>
 #include <GProp_GProps.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <Interface_Static.hxx>
@@ -42,6 +45,7 @@
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
 #include <TopoDS.hxx>
+#include <Precision.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
@@ -54,19 +58,23 @@
 #include <XCAFDoc_ShapeTool.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
 
 #include <nlohmann/json.hpp>
+#include <stl2step/stl2step.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -339,6 +347,66 @@ int RunStepToBrep(const std::string& inStep, const std::string& outBrep)
     return 0;
 }
 
+occ::handle<Geom_BSplineSurface> BasisSpline(const TopoDS_Face& face)
+{
+    TopLoc_Location loc;
+    auto surface = BRep_Tool::Surface(face, loc);
+    auto trim = occ::handle<Geom_RectangularTrimmedSurface>::DownCast(surface);
+    if (!trim.IsNull()) surface = trim->BasisSurface();
+    return occ::handle<Geom_BSplineSurface>::DownCast(surface);
+}
+
+// A trim can cross the periodic seam. BRepGProp subdivides at the basis
+// knots only, missing spans in the next period. SMLib can also split the
+// face at that seam and mesh the wrong side. Put a whole period at the
+// start of the trim, retaining the same points, pcurves and topology.
+TopoDS_Shape AlignPeriodicSplines(const TopoDS_Shape& shape)
+{
+    BRepBuilderAPI_Copy copy;
+    for (TopExp_Explorer fx(shape, TopAbs_FACE); fx.More(); fx.Next())
+    {
+        const auto& face = TopoDS::Face(fx.Current());
+        const auto basis = BasisSpline(face);
+        if (basis.IsNull() || (!basis->IsUPeriodic() && !basis->IsVPeriodic())) continue;
+
+        double u0, u1, v0, v1, firstU, lastU, firstV, lastV;
+        basis->Bounds(u0, u1, v0, v1);
+        BRepTools::UVBounds(face, firstU, lastU, firstV, lastV);
+        const double tol = Precision::PConfusion();
+        const bool wrapU = basis->IsUPeriodic() && (firstU < u0 - tol || lastU > u1 + tol);
+        const bool wrapV = basis->IsVPeriodic() && (firstV < v0 - tol || lastV > v1 + tol);
+        if (!wrapU && !wrapV) continue;
+
+        // Faces using the same surface can have different trims. Copy their
+        // geometry independently, keeping the shared edges of the solid.
+        if (!copy.IsDone()) copy.Perform(shape);
+        const auto spline = BasisSpline(TopoDS::Face(copy.ModifiedShape(face)));
+        if (wrapU) { u0 = firstU; u1 = u0 + basis->UPeriod(); }
+        if (wrapV) { v0 = firstV; v1 = v0 + basis->VPeriod(); }
+        spline->CheckAndSegment(u0, u1, v0, v1);
+
+        // Segment can return the equivalent interval one or more periods
+        // away. Keep the original parameter values used by the edge curves.
+        if (wrapU)
+        {
+            auto knots = spline->UKnots();
+            const double shift = u0 - knots.First();
+            for (double& knot : knots) knot += shift;
+            spline->SetUKnots(knots);
+            spline->SetUPeriodic();
+        }
+        if (wrapV)
+        {
+            auto knots = spline->VKnots();
+            const double shift = v0 - knots.First();
+            for (double& knot : knots) knot += shift;
+            spline->SetVKnots(knots);
+            spline->SetVPeriodic();
+        }
+    }
+    return copy.IsDone() ? copy.Shape() : shape;
+}
+
 int RunInspectStep(const std::string& inStep)
 {
     STEPControl_Controller::Init();
@@ -377,7 +445,7 @@ int RunInspectStep(const std::string& inStep)
     for (TopExp_Explorer ex(shape, TopAbs_FACE); ex.More(); ex.Next()) ++faceCount;
 
     GProp_GProps props;
-    BRepGProp::VolumeProperties(shape, props, 1e-8);
+    BRepGProp::VolumeProperties(AlignPeriodicSplines(shape), props, 1e-8);
     const double vol = std::abs(props.Mass());
 
     Bnd_Box box;
@@ -719,16 +787,8 @@ TopoDS_Shape NormalizeSolidForSMLib(const TopoDS_Shape& rawSolid, bool& outWasNe
         catch (...) {}
     }
 
-    // Verify positive volume orientation
-    GProp_GProps props;
-    BRepGProp::VolumeProperties(s, props, 1e-6);
-    if (props.Mass() < -1e-9)
-    {
-        s.Reverse();
-    }
-
     BRepTools::Clean(s);
-    return s;
+    return AlignPeriodicSplines(s);
 }
 
 json SurfaceStatsForShape(const TopoDS_Shape& shape)
@@ -892,9 +952,6 @@ int RunImportStep(const std::string& inStep, const std::string& outDirStr)
         bool wasNeg = false;
         TopoDS_Shape cleanSolid = NormalizeSolidForSMLib(rawSolid, wasNeg);
 
-        int faceCount = 0;
-        for (TopExp_Explorer fx(cleanSolid, TopAbs_FACE); fx.More(); fx.Next()) ++faceCount;
-        // Reference areas let the native importer prove that every face survived translation.
         json faceAreas = json::array();
         for (TopExp_Explorer fx(cleanSolid, TopAbs_FACE); fx.More(); fx.Next())
         {
@@ -902,6 +959,12 @@ int RunImportStep(const std::string& inStep, const std::string& outDirStr)
             BRepGProp::SurfaceProperties(fx.Current(), faceProps, 1e-6);
             faceAreas.push_back(std::abs(faceProps.Mass()));
         }
+        GProp_GProps props;
+        BRepGProp::VolumeProperties(cleanSolid, props, 1e-7);
+        const double signedVolume = props.Mass();
+        if (signedVolume < -1e-9) cleanSolid.Reverse();
+        const double vol = std::abs(signedVolume);
+        const int faceCount = static_cast<int>(faceAreas.size());
         int edgeCount = 0;
         for (TopExp_Explorer ex(cleanSolid, TopAbs_EDGE); ex.More(); ex.Next()) ++edgeCount;
 
@@ -910,10 +973,6 @@ int RunImportStep(const std::string& inStep, const std::string& outDirStr)
             warnings.push_back("Skipped degenerate solid with fewer than 2 faces (" + baseName + ").");
             return;
         }
-
-        GProp_GProps props;
-        BRepGProp::VolumeProperties(cleanSolid, props, 1e-7);
-        const double vol = std::abs(props.Mass());
 
         Bnd_Box box;
         BRepBndLib::AddOptimal(cleanSolid, box, Standard_True, Standard_False);
@@ -1008,7 +1067,7 @@ int RunImportStep(const std::string& inStep, const std::string& outDirStr)
                     if (ms.IsDone() && !ms.Solid().IsNull())
                     {
                         GProp_GProps vp;
-                        BRepGProp::VolumeProperties(ms.Solid(), vp, 1e-6);
+                        BRepGProp::VolumeProperties(AlignPeriodicSplines(ms.Solid()), vp, 1e-6);
                         if (std::abs(vp.Mass()) > 1e-4)
                         {
                             promotedSolids.push_back(ms.Solid());
@@ -1077,6 +1136,87 @@ int RunImportStep(const std::string& inStep, const std::string& outDirStr)
     return solidIndex > 0 ? 0 : 5;
 }
 
+// The surface of a binary or text STL in its own units, 0 when it cannot be read.
+double StlArea(const char* path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    double area = 0;
+    auto add = [&area](const float* v)
+    {
+        const gp_Vec a(v[3] - v[0], v[4] - v[1], v[5] - v[2]), b(v[6] - v[0], v[7] - v[1], v[8] - v[2]);
+        area += a.Crossed(b).Magnitude() / 2;
+    };
+    std::uint32_t count = 0;
+    if (data.size() >= 84) std::memcpy(&count, data.data() + 80, 4);
+    float v[9];
+    if (count && data.size() == 84 + std::uint64_t(count) * 50)
+    {
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            std::memcpy(v, data.data() + 84 + std::size_t(i) * 50 + 12, sizeof v);
+            add(v);
+        }
+        return area;
+    }
+    std::istringstream text(data);
+    std::string word;
+    int n = 0;
+    while (text >> word)
+        if (word == "vertex" && text >> v[n] >> v[n + 1] >> v[n + 2] && (n += 3) == 9)
+        {
+            add(v);
+            n = 0;
+        }
+    return area;
+}
+
+// Produces only a candidate. A caller must import it normally and check it
+// against the source mesh before offering it as an editable part.
+int MeshToStep(const char* input, const char* output, const std::string& units)
+{
+    stl2step::Options options;
+    options.input = input;
+    options.output = output;
+    options.smooth = true;
+    // This takes a single flat strip between two faces for a rounding, so it
+    // turns chamfers round. Real roundings are found without it.
+    options.smoothFillets = false;
+    options.threads = 1;
+    if (units == "cm") options.scale = 10;
+    else if (units == "in") options.scale = 25.4;
+    else if (units != "mm") return 1;
+
+    std::error_code ec;
+    if (options.output.empty() || fs::exists(output, ec) || ec)
+    {
+        std::cerr << "Choose a new STEP file.\n";
+        return 1;
+    }
+    const auto result = stl2step::convert(options);
+    // Warnings are no reason to refuse: they say what stayed faceted.
+    if (!result.ok || !result.watertight ||
+        result.openShells || !result.solids || result.components != result.solids)
+    {
+        fs::remove(output, ec);
+        std::cerr << json({{"error", result.error.empty() ? "Could not make a closed solid." : result.error},
+                           {"warnings", result.warnings}}).dump() << "\n";
+        return 5;
+    }
+    // Its own checks look at corners, so a flat that became round can slip through.
+    // The two volumes tell: spread over the surface, the difference stays tiny.
+    const double area = StlArea(input) * options.scale * options.scale;
+    if (!(result.stepVolumeMM3 > 0) || !(area > 0) ||
+        std::abs(result.stepVolumeMM3 - result.meshVolumeMM3) > 0.05 * area)
+    {
+        fs::remove(output, ec);
+        std::cerr << json({{"error", "The result does not have the volume of the mesh."}}).dump() << "\n";
+        return 5;
+    }
+    std::cout << "{\"candidate\":true}\n";
+    return 0;
+}
+
 } // namespace
 
 // Opt out of Windows background throttling, because someone is waiting on this import.
@@ -1097,6 +1237,7 @@ int main(int argc, char** argv)
     if (argc < 3)
     {
         std::cerr << "Usage:\n"
+                  << "  step_bridge mesh-to-step <in.stl> <new.step> [mm|cm|in]\n"
                   << "  step_bridge brep-to-step <in.brep> <out.step> [--schema AP242DIS|AP214IS] [--parts parts.json]\n"
                   << "  step_bridge step-to-brep <in.step> <out.brep>\n"
                   << "  step_bridge inspect-step <in.step>\n"
@@ -1105,6 +1246,11 @@ int main(int argc, char** argv)
     }
 
     const std::string cmd = argv[1];
+    if (cmd == "mesh-to-step")
+    {
+        if (argc != 4 && argc != 5) return 1;
+        return MeshToStep(argv[2], argv[3], argc == 5 ? argv[4] : "mm");
+    }
     if (cmd == "brep-to-step")
     {
         if (argc < 4) return 1;

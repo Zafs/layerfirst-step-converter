@@ -32,6 +32,9 @@ self.onmessage = async ({ data: { args, files, collect, wasm } }) => {
     const code = callMain([...args]);
     // Running out of memory ends the converter. Whatever it had written by then is not the whole answer.
     if (ended) throw new Error(ended);
+    if (args[0] === 'mesh-to-step' && code && output.some(line => /unknown command/i.test(line))) {
+      throw new Error('This STEP converter does not support mesh conversion. Reset it or choose a newer one.');
+    }
     const made = {};
     const walk = (dir) => {
       for (const name of FS.readdir(dir)) {

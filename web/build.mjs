@@ -37,7 +37,7 @@ const configure = (source, build, list) => run('cmake', ['-S', source, '-B', bui
 const modules = ['ApplicationFramework', 'DataExchange', 'Draw', 'FoundationClasses', 'ModelingAlgorithms', 'ModelingData', 'Visualization', 'DETools'];
 const unused = ['FREETYPE', 'TK', 'OPENGL', 'GLES2', 'XLIB', 'VTK', 'TBB', 'RAPIDJSON', 'DRACO', 'FREEIMAGE', 'FFMPEG', 'OPENVR', 'EIGEN'];
 configure(occt, `${work}/occt`, [
-  '-DBUILD_LIBRARY_TYPE=Static', '-DBUILD_ADDITIONAL_TOOLKITS=TKDESTEP TKXCAF', '-DBUILD_DOC_Overview=OFF', `-DINSTALL_DIR=${prefix}`, `-DCMAKE_INSTALL_PREFIX=${prefix}`,
+  '-DBUILD_LIBRARY_TYPE=Static', '-DBUILD_ADDITIONAL_TOOLKITS=TKDESTEP TKXCAF TKDESTL TKBO TKPrim TKMesh', '-DBUILD_DOC_Overview=OFF', `-DINSTALL_DIR=${prefix}`, `-DCMAKE_INSTALL_PREFIX=${prefix}`,
   '-DINSTALL_DIR_LAYOUT=Unix', '-DINSTALL_DIR_LIB=lib', '-DINSTALL_DIR_INCLUDE=include/opencascade',
   ...modules.map((m) => `-DBUILD_MODULE_${m}=OFF`), ...unused.map((m) => `-DUSE_${m}=OFF`),
   // One OpenCASCADE file needs <mutex> without asking for it. There are no signals in a browser, and preparing for them would slow down every step.
@@ -53,7 +53,9 @@ mkdirSync(out, { recursive: true });
 for (const name of ['step.mjs', 'step.wasm']) copyFileSync(`${build}/${name}`, `${out}/${name}`);
 copyFileSync(path.join(here, 'step_worker.mjs'), `${out}/step_worker.mjs`);
 if (!object) {
-  const made = readdirSync(build, { recursive: true }).find((f) => /main\.cpp\.(o|obj)$/.test(f));
-  if (made && existsSync(`${build}/${made}`)) copyFileSync(`${build}/${made}`, `${out}/step_converter.o`);
+  // The relinkable object must include the entire converter, including TrueForm.
+  const dir = `${build}/CMakeFiles/step.dir`;
+  const objects = readdirSync(dir, { recursive: true }).filter(f => /\.cpp\.(o|obj)$/.test(f)).map(f => path.join(dir, f));
+  run('em++', ['-r', ...objects, '-o', `${out}/step_converter.o`]);
 }
 console.log(`Built in ${out}`);

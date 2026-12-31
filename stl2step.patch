@@ -1,0 +1,272 @@
+diff --git a/src/refit_grow.cpp b/src/refit_grow.cpp
+--- a/src/refit_grow.cpp
++++ b/src/refit_grow.cpp
+@@ -988,6 +988,12 @@ CommitEval evaluateCommit(const MeshView& mv, const DerivedTols& tol,
+         ev.failGate = Gate::G1;
+         return ev;
+     }
++    // LayerFirst: walls that turn by more than 30 degrees at a time are a
++    // designed polygon. See kNMin in refit_ngon.cpp.
++    if (ev.d2.nSides > 0 && ev.d2.nSides < 12) {
++        ev.failGate = Gate::G1;
++        return ev;
++    }
+     const bool coarse = coarseFusionBand(mv);
+     const double lift = std::max(0.0, ev.radius - rBeforeRefine);
+     if (coarse) {
+@@ -1795,6 +1801,27 @@ bool growProvisionalA2(const MeshView& mv, const SegmentParams&, const DerivedTo
+     return true;
+ }
+ 
++// LayerFirst: the flat of a D-shaped shaft has all its corners on the round wall,
++// so no test of the corners tells them apart. Its width does: it spans the angle of
++// several walls, and its middle lies deeper than theirs.
++double wallWidth(const MeshView& mv, const Provisional& p, const gp_Dir& axis) {
++    const gp_XYZ across = axis.XYZ().Crossed(p.plane.Direction().XYZ());
++    double lo = std::numeric_limits<double>::max(), hi = -lo;
++    for (int lt : p.tris)
++        for (int k = 0; k < 3; k++) {
++            const double t = localTriVert(mv, lt, k).Dot(across);
++            lo = std::min(lo, t);
++            hi = std::max(hi, t);
++        }
++    return std::max(0.0, hi - lo);
++}
++
++bool isFlatBesideWalls(double width, double wall, double phi, const DerivedTols& tol) {
++    if (!(phi > 0.0) || width <= 1.5 * wall) return false;
++    const double radius = (width + wall) / (2.0 * phi);
++    return (width * width - wall * wall) / (8.0 * radius) > tol.epsMesh;
++}
++
+ bool claimCylindersB1(const MeshView& mv, const SegmentParams&, const DerivedTols& tol,
+                       SegmentWork& work) {
+     if (lawbandDiagOn())
+@@ -1873,6 +1900,11 @@ bool claimCylindersB1(const MeshView& mv, const SegmentParams&, const DerivedTol
+         if (P.seedTried || Q.seedTried) continue;
+ 
+         const gp_Dir seedAxis = seedPairAxis(P, Q);
++        {
++            const double wP = wallWidth(mv, P, seedAxis), wQ = wallWidth(mv, Q, seedAxis);
++            const double phi = phiToSet(adj, seed.p, { seed.q });
++            if (isFlatBesideWalls(std::max(wP, wQ), std::min(wP, wQ), phi, tol)) continue;
++        }
+ 
+         std::vector<int> members = { seed.p, seed.q };
+         std::vector<char> inClaim(work.provisionals.size(), 0);
+@@ -1919,6 +1951,9 @@ bool claimCylindersB1(const MeshView& mv, const SegmentParams&, const DerivedTol
+             for (int m : members)
+                 memAreas.push_back(work.provisionals[m].area);
+             const double medArea = medianOf(memAreas);
++            std::vector<double> memWidths;
++            for (int m : members) memWidths.push_back(wallWidth(mv, work.provisionals[m], aS));
++            const double medWidth = medianOf(memWidths);
+             if (p1DiagOn()) {
+                 std::fprintf(stderr,
+                              "  grow |S|=%zu axis=%s scW1=%.4g scSeed=%.4g cS=%.4g "
+@@ -1944,6 +1979,7 @@ bool claimCylindersB1(const MeshView& mv, const SegmentParams&, const DerivedTol
+                 if (medArea > 0.0
+                     && X.area * DerivedTols::kGaussPlanarity > medArea)
+                     continue;
++                if (isFlatBesideWalls(wallWidth(mv, X, aS), medWidth, phi, tol)) continue;
+                 // D1.3-A1c (g5): membership vs current axis and the set's own offset.
+                 const gp_XYZ nXbar = areaWeightedNbar(mv, X.tris);
+                 const double g5Bound = sin3 + angleBandEps(sin3);
+@@ -2279,8 +2315,110 @@ bool peelLargeArcStripsA2b(const MeshView& mv, const DerivedTols& tol, SegmentWo
+     return true;
+ }
+ 
++// LayerFirst: the later stages hand leftover triangles to a cylinder when their
++// corners lie on it, and so take in the flat of a D-shaped shaft again. A triangle
++// much wider than the walls of its cylinder goes back, and A3 makes it a plane.
++void releaseFlatsOnCylinders(const MeshView& mv, const DerivedTols& tol, SegmentWork& work) {
++    for (Region& reg : work.accepted) {
++        if (reg.type != SurfType::Cylinder || reg.tris.size() < 8 || !(reg.radius > 0.0)) continue;
++        const gp_Dir axis = reg.ax.Direction();
++        const gp_XYZ a = axis.XYZ(), c = reg.ax.Location().XYZ();
++        std::vector<double> widths;
++        for (int lt : reg.tris) {
++            gp_XYZ v[3];
++            for (int k = 0; k < 3; k++) {
++                v[k] = localTriVert(mv, lt, k) - c;
++                v[k] -= a * v[k].Dot(a);
++            }
++            widths.push_back(std::sqrt(std::max({(v[0] - v[1]).SquareModulus(),
++                                                 (v[1] - v[2]).SquareModulus(),
++                                                 (v[2] - v[0]).SquareModulus()})));
++        }
++        const double wall = percentile75(widths);
++        std::vector<int> keep, flat;
++        for (size_t i = 0; i < reg.tris.size(); i++) {
++            const bool wide = widths[i] > 1.5 * wall
++                && (widths[i] * widths[i] - wall * wall) / (8.0 * reg.radius) > tol.epsMesh;
++            (wide ? flat : keep).push_back(reg.tris[i]);
++        }
++        if (flat.empty() || keep.empty()) continue;
++        const CommitEval ev = evaluateCommit(mv, tol, keep, axis);
++        if (ev.failGate != Gate::PASS) continue;
++        fillCylinderRegion(mv, ev, axis, keep, reg);
++        for (Provisional& p : work.provisionals)
++            p.tris.erase(std::remove_if(p.tris.begin(), p.tris.end(), [&](int t) {
++                return std::binary_search(flat.begin(), flat.end(), t); }), p.tris.end());
++        // One plane for all triangles of a flat, several flats stay apart.
++        while (!flat.empty()) {
++            const gp_Dir n = triNormalLocal(mv, flat.front());
++            const gp_XYZ at = localTriVert(mv, flat.front(), 0);
++            Provisional p;
++            std::vector<int> rest;
++            for (int t : flat) {
++                const bool same = n.XYZ().Crossed(triNormalLocal(mv, t).XYZ()).Modulus() < 1e-3
++                    && std::abs((localTriVert(mv, t, 0) - at).Dot(n.XYZ())) <= tol.epsMesh;
++                (same ? p.tris : rest).push_back(t);
++                if (same) p.area += triAreaLocal(mv, t);
++            }
++            p.plane = gp_Ax3(gp_Pnt(at), n);
++            computeProvDeviations(mv, p);
++            work.provisionals.push_back(p);
++            flat.swap(rest);
++        }
++    }
++}
++
++// LayerFirst: finely divided meshes turn by less than thetaCylLo from wall to wall,
++// and their partial cylinders stayed faceted. This runs on what the exact stages left.
++bool claimFineCylinders(const MeshView& mv, const SegmentParams& p, const DerivedTols& tolIn,
++                        SegmentWork& work) {
++    DerivedTols tol = tolIn;
++    tol.thetaCylLo = std::min(tolIn.thetaCylLo, M_PI / 180.0);
++    for (Provisional& prov : work.provisionals) prov.seedTried = false;
++    std::vector<char> before(mv.nTri, 0);
++    for (const Region& reg : work.accepted)
++        for (int t : reg.tris) before[static_cast<size_t>(t)] = 1;
++    if (!claimCylindersB1(mv, p, tol, work)) return false;
++
++    // As in refit_ngon.cpp: the axis comes from many short folds and is off by about
++    // 1e-5, and then the rims miss the flat faces and fall apart into short lines.
++    // Take the normal of the largest flat face at an end where one is square to it.
++    const EdgeAdj ea = buildEdgeAdj(mv);
++    std::vector<int> owner(mv.nTri, -1);
++    for (size_t i = 0; i < work.provisionals.size(); i++)
++        for (int t : work.provisionals[i].tris) owner[static_cast<size_t>(t)] = static_cast<int>(i);
++    for (Region& reg : work.accepted) {
++        if (reg.type != SurfType::Cylinder || reg.tris.empty()
++            || before[static_cast<size_t>(reg.tris.front())]) continue;
++        const gp_XYZ axis = reg.ax.Direction().XYZ();
++        double best = 0.0;
++        gp_Dir square = reg.ax.Direction();
++        for (int e = 0; e < static_cast<int>(mv.nEdge); e++) {
++            const int t0 = ea.tri[e][0], t1 = ea.tri[e][1];
++            if (t0 < 0 || t1 < 0) continue;
++            const bool in0 = std::binary_search(reg.tris.begin(), reg.tris.end(), t0);
++            if (in0 == std::binary_search(reg.tris.begin(), reg.tris.end(), t1)) continue;
++            const int o = owner[static_cast<size_t>(in0 ? t1 : t0)];
++            if (o < 0) continue;
++            const Provisional& cap = work.provisionals[static_cast<size_t>(o)];
++            if (cap.area <= best) continue;
++            const gp_Dir n = cap.plane.Direction();
++            if (n.XYZ().Crossed(axis).Modulus() > 1e-3) continue;
++            best = cap.area;
++            square = n;
++        }
++        if (!(best > 0.0)) continue;
++        square = canonicalAxis(square.XYZ());
++        const std::vector<int> tris = reg.tris;
++        const CommitEval ev = evaluateCommit(mv, tol, tris, square);
++        if (ev.failGate == Gate::PASS) fillCylinderRegion(mv, ev, square, tris, reg);
++    }
++    return true;
++}
++
+ bool commitPlanesA3(const MeshView& mv, const SegmentParams&, const DerivedTols& tol,
+                     SegmentWork& work) {
++    releaseFlatsOnCylinders(mv, tol, work);
+     // Shatter-class unclaimed provisionals stay Unclaimed so stage D emits
+     // islands (I1). Area floor is D5.2: epsPlane * diag (epsPlane already
+     // max(epsMesh, sewTol, 0.02)). 1–2 tris is the A2 shatter grain of a
+diff --git a/src/refit_ngon.cpp b/src/refit_ngon.cpp
+--- a/src/refit_ngon.cpp
++++ b/src/refit_ngon.cpp
+@@ -39,7 +39,9 @@ namespace {
+ constexpr double kTiny = 1e-30;
+ constexpr double kPi = 3.14159265358979323846264338327950288;
+ constexpr double kTwoPi = 2.0 * kPi;
+-constexpr int kNMin = 6;
++// LayerFirst: a ring of 6 to 11 equal walls is a designed polygon, such as a nut
++// pocket. Making it round would move its flats by up to 13% of the radius.
++constexpr int kNMin = 12;
+ constexpr int kNMax = 256;  // N>256 is tessellation noise, not a designed hole
+ constexpr int kMaxCycles = 4096;
+ constexpr double kCapAreaMul = 4.0;
+@@ -504,8 +506,12 @@ void collectGeneratorCycles(const MeshView& mv, const std::vector<Provisional>&
+         }
+ 
+         // Non-2-regular leftovers: bounded DFS from unused degree>2 nodes.
++        // LayerFirst: the number of paths grows exponentially with the walls, and
++        // most of them lead nowhere.
++        int steps = 0;
+         auto dfs = [&](auto&& self, int start, int cur, int prev, std::vector<int>& path,
+                        std::vector<char>& on) -> void {
++            if (++steps > 200000) return;
+             if (static_cast<int>(out.size()) >= kMaxCycles) return;
+             if (path.size() >= static_cast<size_t>(kNMax)) return;
+             for (int nxt : g[static_cast<size_t>(cur)]) {
+@@ -1005,6 +1011,27 @@ bool tryAcceptCycle(const MeshView& mv, const DerivedTols& tol, SegmentWork& wor
+     }
+     if (!haveAxis) return no("no-axis");
+ 
++    // LayerFirst: the axis above is the mean of many short folds between narrow
++    // walls, so the rounding of the file tilts it by about 1e-5. Its rims then
++    // miss the flat faces they lie on, and the wall or the whole solid is refused
++    // later. A flat face at the end of the walls is far more exact: where one is
++    // square to the axis within 0.06 degrees, take its normal.
++    {
++        double best = 0.0;
++        gp_Dir square = axis;
++        for (int m : cyc.order) {
++            for (const ProvLink& L : adj[static_cast<size_t>(m)]) {
++                const Provisional& cap = provs[static_cast<size_t>(L.other)];
++                if (!provEligible(cap) || cap.area <= best) continue;
++                const gp_Dir n = cap.plane.Direction();
++                if (n.XYZ().Crossed(axis.XYZ()).Modulus() > 1e-3) continue;
++                best = cap.area;
++                square = n;
++            }
++        }
++        if (best > 0.0) axis = canonicalAxis(square.XYZ());
++    }
++
+     const gp_XYZ axyz(axis.X(), axis.Y(), axis.Z());
+ 
+     // Skip turning-axis blends: successive generators must stay ∥ mean axis.
+diff --git a/src/refit_segment.cpp b/src/refit_segment.cpp
+--- a/src/refit_segment.cpp
++++ b/src/refit_segment.cpp
+@@ -34,6 +34,8 @@ bool refuteNgonByLaw(const MeshView& mv, const SegmentParams& p, const DerivedTo
+                      SegmentWork& work);
+ bool claimRelRevolve(const MeshView& mv, const SegmentParams& p, const DerivedTols& tol,
+                      SegmentWork& work, RelRevolveMode mode, bool apexOnly);
++bool claimFineCylinders(const MeshView& mv, const SegmentParams& p, const DerivedTols& tol,
++                        SegmentWork& work);
+ bool reclaimRelational(const MeshView& mv, const SegmentParams& p, const DerivedTols& tol,
+                        SegmentWork& work, RelRevolveMode mode);
+ bool claimRuledQuads(const MeshView& mv, const SegmentParams& p, const DerivedTols& tol,
+@@ -75,7 +77,9 @@ bool runStages(const MeshView& mv, const SegmentParams& p, const DerivedTols& to
+     if (!chartsA1(mv, p, tol, work)) return false;
+ 
+     if (!growProvisionalA2(mv, p, tol, work)) return false;
+-    if (!claimLawBandsL(mv, p, tol, work)) return false;
++    // LayerFirst: claimLawBandsL is left out. On finely divided bores (100 walls
++    // and more) it tests every run of walls against every other one, which took
++    // minutes, and the stages below find the same bores without it.
+     if (!claimNgonWallsA(mv, p, tol, work)) return false;
+     // A chamfer ring is claimed by the stage that can certify it, as soon as
+     // that stage's input exists. C's input is an ACCEPTED closed-360 cylinder,
+@@ -145,6 +149,8 @@ bool runTorusStages(const MeshView& mv, const SegmentParams& p, const DerivedTol
+     if (!claimDraftedCones(mv, p, tol, work)) return false;
+     if (!claimAnchoredRounds(mv, p, tol, work, true)) return false;
+ 
++    // LayerFirst: see claimFineCylinders in refit_grow.cpp.
++    if (!claimFineCylinders(mv, p, tol, work)) return false;
+     if (!commitPlanesA3(mv, p, tol, work)) return false;
+     // D-gid-7.12: a certified torus grows over its own surface on what A3 left.
+     if (!claimTorusSameSurface(mv, p, work)) return false;
