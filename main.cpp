@@ -1173,7 +1173,7 @@ double StlArea(const char* path)
 
 // Produces only a candidate. A caller must import it normally and check it
 // against the source mesh before offering it as an editable part.
-int MeshToStep(const char* input, const char* output, const std::string& units)
+int MeshToStep(const char* input, const char* output, const std::string& units, bool keepStrips)
 {
     stl2step::Options options;
     options.input = input;
@@ -1182,6 +1182,7 @@ int MeshToStep(const char* input, const char* output, const std::string& units)
     // This takes a single flat strip between two faces for a rounding, so it
     // turns chamfers round. Real roundings are found without it.
     options.smoothFillets = false;
+    options.keepStrips = keepStrips;
     options.threads = 1;
     if (units == "cm") options.scale = 10;
     else if (units == "in") options.scale = 25.4;
@@ -1193,7 +1194,17 @@ int MeshToStep(const char* input, const char* output, const std::string& units)
         std::cerr << "Choose a new STEP file.\n";
         return 1;
     }
-    const auto result = stl2step::convert(options);
+    auto result = stl2step::convert(options);
+    // A broad plane can take in the start of a shallow curve. If the analytic
+    // rebuild then reverts to more facets than the editor can use, try a
+    // tighter plane fit once. Both attempts share the caller's deadline.
+    if (!keepStrips && result.ok && result.watertight && result.smoothRevertedComponents > 0 &&
+        result.facesAfterSmooth > 200 && result.facesAfterSmooth > result.triangles / 2)
+    {
+        if (!fs::remove(output, ec) || ec) return 1;
+        options.smoothTolMM = 0.005;
+        result = stl2step::convert(options);
+    }
     // Warnings are no reason to refuse: they say what stayed faceted.
     if (!result.ok || !result.watertight ||
         result.openShells || !result.solids || result.components != result.solids)
@@ -1237,7 +1248,7 @@ int main(int argc, char** argv)
     if (argc < 3)
     {
         std::cerr << "Usage:\n"
-                  << "  step_bridge mesh-to-step <in.stl> <new.step> [mm|cm|in]\n"
+                  << "  step_bridge mesh-to-step <in.stl> <new.step> [mm|cm|in] [--keep-strips]\n"
                   << "  step_bridge brep-to-step <in.brep> <out.step> [--schema AP242DIS|AP214IS] [--parts parts.json]\n"
                   << "  step_bridge step-to-brep <in.step> <out.brep>\n"
                   << "  step_bridge inspect-step <in.step>\n"
@@ -1248,8 +1259,8 @@ int main(int argc, char** argv)
     const std::string cmd = argv[1];
     if (cmd == "mesh-to-step")
     {
-        if (argc != 4 && argc != 5) return 1;
-        return MeshToStep(argv[2], argv[3], argc == 5 ? argv[4] : "mm");
+        if (argc < 4 || argc > 6 || (argc == 6 && std::string(argv[5]) != "--keep-strips")) return 1;
+        return MeshToStep(argv[2], argv[3], argc >= 5 ? argv[4] : "mm", argc == 6);
     }
     if (cmd == "brep-to-step")
     {

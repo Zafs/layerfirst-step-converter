@@ -261,12 +261,112 @@ diff --git a/src/refit_segment.cpp b/src/refit_segment.cpp
      if (!claimNgonWallsA(mv, p, tol, work)) return false;
      // A chamfer ring is claimed by the stage that can certify it, as soon as
      // that stage's input exists. C's input is an ACCEPTED closed-360 cylinder,
+@@ -92,3 +96,3 @@
+     if (!claimChamferConesC(mv, p, tol, work, 1)) return false;
+-    if (!claimCylindersB1(mv, p, tol, work)) return false;
++    if (tol.thetaCylLo <= tol.thetaCylHi && !claimCylindersB1(mv, p, tol, work)) return false;
+     if (!claimChamferConesC(mv, p, tol, work, 2)) return false;
+@@ -100,3 +104,3 @@
+     // H0 (D-fc-1.3): after C1, before the pre-torus snapshot.
+-    if (!claimRelExtrude(mv, p, tol, work)) return false;
++    if (tol.thetaCylLo <= tol.thetaCylHi && !claimRelExtrude(mv, p, tol, work)) return false;
+     if (!refuteNgonByLaw(mv, p, tol, work)) return false;
 @@ -145,6 +149,8 @@ bool runTorusStages(const MeshView& mv, const SegmentParams& p, const DerivedTol
      if (!claimDraftedCones(mv, p, tol, work)) return false;
      if (!claimAnchoredRounds(mv, p, tol, work, true)) return false;
  
 +    // LayerFirst: see claimFineCylinders in refit_grow.cpp.
-+    if (!claimFineCylinders(mv, p, tol, work)) return false;
++    if (tol.thetaCylLo <= tol.thetaCylHi && !claimFineCylinders(mv, p, tol, work)) return false;
      if (!commitPlanesA3(mv, p, tol, work)) return false;
      // D-gid-7.12: a certified torus grows over its own surface on what A3 left.
      if (!claimTorusSameSurface(mv, p, work)) return false;
+diff --git a/src/stl2step.cpp b/src/stl2step.cpp
+--- a/src/stl2step.cpp
++++ b/src/stl2step.cpp
+@@ -1195,3 +1195,3 @@
+         {
+-            struct EdgeStat { uint32_t cnt = 0; int t1 = -1, t2 = -1; };
++            struct EdgeStat { uint32_t cnt = 0; int t1 = -1, t2 = -1, t3 = -1, t4 = -1; };
+             std::unordered_map<uint64_t, EdgeStat> edges;
+@@ -1207,2 +1207,4 @@
+                         else if (e.t2 < 0) e.t2 = t;
++                        else if (e.t3 < 0) e.t3 = t;
++                        else if (e.t4 < 0) e.t4 = t;
+                     }
+@@ -1242,2 +1244,38 @@
+                 if (kv.second.cnt == 2) uf.unite(kv.second.t1, kv.second.t2);
++            // LayerFirst: two flush blocks share a face, but their triangulations
++            // of it need not agree. Splitting at all four-use edges strands both
++            // copies of the face as open shells. Follow only an unambiguous pair
++            // of convex right angles, with a straight outside and opposite inside
++            // normals. Keep every triangle. Pass C checks each shell separately.
++            for (const auto& kv : edges) {
++                const EdgeStat& e = kv.second;
++                if (e.cnt != 4) continue;
++                const int u = int(kv.first >> 32), v = int(uint32_t(kv.first));
++                gp_XYZ axis = pts[v] - pts[u];
++                if (axis.Modulus() <= Precision::Confusion()) continue;
++                axis.Normalize();
++                struct Side { int tri; gp_XYZ normal; };
++                Side sides[4];
++                int fwd = 0, rev = 4;
++                for (int id : {e.t1, e.t2, e.t3, e.t4}) {
++                    const Tri& t = tris[id];
++                    gp_XYZ n = (pts[t.b] - pts[t.a]).Crossed(pts[t.c] - pts[t.a]);
++                    if (n.Modulus() <= Precision::Confusion() * Precision::Confusion()) break;
++                    n.Normalize();
++                    const bool forward = (t.a == u && t.b == v) || (t.b == u && t.c == v)
++                                      || (t.c == u && t.a == v);
++                    sides[forward ? fwd++ : --rev] = {id, n};
++                }
++                if (fwd != 2 || rev != 2) continue;
++                auto turn = [&](int a, int b) {
++                    return axis.Dot(sides[a].normal.Crossed(sides[b].normal));
++                };
++                if (turn(0, 2) < turn(0, 3)) std::swap(sides[2], sides[3]);
++                if (turn(0, 2) < 1 - 1e-9 || turn(1, 3) < 1 - 1e-9) continue;
++                const double x = sides[0].normal.Dot(sides[3].normal);
++                const double y = sides[1].normal.Dot(sides[2].normal);
++                if (x * y > -1 + 1e-9) continue;
++                uf.unite(sides[0].tri, sides[2].tri);
++                uf.unite(sides[1].tri, sides[3].tri);
++            }
+         }
+@@ -1316,7 +1360,15 @@
+         meshVolume = 0;
++        bool positive = false, negative = false;
+         for (auto& kv : comps) {
+             if (kv.second.open || kv.second.nonManifold || kv.second.conflict)
+                 watertight = false;
++            positive |= kv.second.vol > 0.0;
++            negative |= kv.second.vol < 0.0;
+             meshVolume += std::fabs(kv.second.vol);
+         }
++        // LayerFirst: an inward shell can bound a void. Making a separate
++        // positive solid of it would fill that void. Both the unsigned sum
++        // above and an unsigned surface distance would miss the error.
++        if (positive && negative)
++            return fail(r, "Shells have opposite orientations.");
+
+@@ -1387,2 +1439,10 @@
+         segp.thetaPlaneDeg = opt.smoothAngleDeg;
++        // LayerFirst: a sheet of many small parts repeats expensive blend
++        // intersections on every copy. Above the original editor limit, if
++        // even the largest shell is within the coarse band (up to 1200),
++        // use the same conservative pass as on an import retry. An empty
++        // seed interval skips cylinder growth and the related extrusion fit.
++        // Certified rings and planes remain eligible.
++        const bool manySmall = nTri > 10000 && !order.empty() && comps.at(order.front()).tris.size() <= 1200;
++        if (opt.keepStrips || manySmall) segp.thetaCylLoDeg = 180.0;
+         segp.doFillets = opt.smoothFillets;
+diff --git a/include/stl2step/stl2step.hpp b/include/stl2step/stl2step.hpp
+--- a/include/stl2step/stl2step.hpp
++++ b/include/stl2step/stl2step.hpp
+@@ -128,4 +128,7 @@
+     // is false.
+     bool smoothFillets = true;
++
++    // LayerFirst: keep strips when fitting partial cylinders broke the solid.
++    bool keepStrips = false;
+
+     // Directory for one DXF per prismatic slab (`--dxf <dir>`). Empty (default)

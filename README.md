@@ -13,12 +13,12 @@ The converter is a program of its own. Lite loads it when STEP is first used, ru
 | BlinkingSun/stl2step | 1.11.0, commit 54dc8c75c707cb13f67355683b3df4d4e7721a64, source and headers unchanged in `third_party/stl2step`; the build applies `stl2step.patch` to a copy |
 | nlohmann/json | 3.11.3, in `third_party` |
 
-Each release is named after the folder Lite loads the converter from, and carries the OCCT source archive it was built from. This is **step-978aa6f32eff**:
+Each release is named after the folder Lite loads the converter from, and carries the OCCT source archive it was built from. This is **step-c16c47c5a4f0**:
 
 | File on the site | SHA-256 |
 | --- | --- |
-| `step.mjs` | `5e7798d3f4a3442df6c67708b94fb83a6c3bfd33304468a4fad11a781aebf716` |
-| `step.wasm` | `a4201c8971d0764c455418324e0b71639b123499d99559a1bda6acbf4c9091df` |
+| `step.mjs` | `ace626f8f54bc1e3a06b3e2af33c6379668ec57c5e3ae5c7d671c962091a22ba` |
+| `step.wasm` | `a2b0ebc9814488f7835a208fc964f9abe93f6f20b7d4fc34a19ff08509e6e356` |
 | `step_worker.mjs` | `15bc6df2a4203fcfd121df33a24845dd30ff1a9e25ea656e1fc0348a0a76f470` |
 
 `occt-V8_0_2.tar.gz`, SHA-256 `c1b91e83527137a96c2ab272220ee8143ac797576c5fd29c9e7178e23caa98d1`
